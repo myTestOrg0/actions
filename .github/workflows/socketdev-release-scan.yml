@@ -174,15 +174,16 @@ jobs:
           if [ -n "$head_branch" ] && [ "$SCAN_BRANCH" = "$head_branch" ]; then
             head_flags=(--default-branch)
           fi
-          # TEST ONLY: pretend the caller run started from the default branch.
-          export GITHUB_REF=refs/heads/develop GITHUB_SHA="$(git rev-parse refs/remotes/origin/develop)"
           # GITHUB_REF and GITHUB_SHA describe the caller run, not the scanned
           # commit. Without a branch ref the CLI does not mark the scan as a
           # default-branch scan on its own; only --default-branch above does.
           # The time limit leaves room for the verdict and the summary.
+          # TEST ONLY: a CLI that hangs.
+          mkdir -p "$RUNNER_TEMP/fake" && printf '#!/bin/sh\nsleep 300\n' > "$RUNNER_TEMP/fake/socketcli" && chmod +x "$RUNNER_TEMP/fake/socketcli"
+          PATH="$RUNNER_TEMP/fake:$PATH"
           scan() {
             GITHUB_REF=refs/tags/socket-release-scan GITHUB_SHA="$SCAN_COMMIT" \
-            timeout --kill-after=30s 5m socketcli \
+            timeout --kill-after=5s 10s socketcli \
               --repo "$SCAN_REPO" \
               --branch "$SCAN_BRANCH" \
               --commit-sha "$SCAN_COMMIT" \
