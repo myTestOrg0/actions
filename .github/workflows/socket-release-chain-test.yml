@@ -59,6 +59,7 @@ jobs:
   publish:
     name: Build and publish image (placeholder)
     needs: [validate, socket]
+    if: ${{ !cancelled() && needs.validate.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - shell: bash
