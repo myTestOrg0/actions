@@ -35,7 +35,7 @@ jobs:
   scan:
     name: Socket dependency security
     runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
-    timeout-minutes: 1
+    timeout-minutes: 15
     continue-on-error: true # report-only for now
     defaults:
       run:
@@ -52,9 +52,6 @@ jobs:
       # The reachability engine (Coana CLI). Update together with the CLI lock file.
       REACH_ENGINE_VERSION: 15.15.2
     steps:
-      - name: TEST ONLY hang
-        run: sleep 200
-
       - name: Check out the scanner lock file from the central repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
