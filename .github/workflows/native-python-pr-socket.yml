@@ -159,7 +159,7 @@ jobs:
       - name: Scan the PR snapshot and update the PR comment
         working-directory: candidate
         env:
-          SOCKET_SECURITY_API_KEY: invalid-key-double-failure-test # TEMPORARY: simulates lost access to Socket in the scan step
+          SOCKET_SECURITY_API_KEY: ${{ secrets.SOCKET_SECURITY_API_KEY }}
           GH_API_TOKEN: ${{ github.token }}
           EVENT_ACTION: synchronize
           BASELINE_SCAN_ID: ${{ steps.baseline.outputs.scan_id }}
