@@ -1,0 +1,135 @@
+# TEST (test org only): runs the "Scan Docker image with Trivy" step of
+# k8s-build-push-harbor.yml from this branch, verbatim, once per Harbor target.
+# VEX data: myTestOrg0/vex-scope-demo, branch image-scope-test (copy of lidofinance/vex PR 10).
+name: K8s Trivy VEX image scope test
+
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        description: Image name inside the team-si Harbor project
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Image scope (${{ inputs.image_name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE_NAME: ${{ inputs.image_name }}
+      IMAGE_REF: local-build:${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          persist-credentials: false
+
+      - name: Checkout the workflow under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: myTestOrg0/actions
+          ref: test/vex-image-scope
+          path: wf
+          persist-credentials: false
+
+      - name: Build image, extract the scan step
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_NAME" =~ ^[a-z0-9-]+$ ]] || { echo "bad image_name"; exit 1; }
+          T="$RUNNER_TEMP/t"; mkdir -p "$T"; echo "T=$T" >> "$GITHUB_ENV"
+          docker build -q -t "$IMAGE_REF" app
+          python3 - <<'PY'
+          import os, re, textwrap
+          T = os.environ["T"]
+          text = open("wf/.github/workflows/k8s-build-push-harbor.yml").read()
+          step = re.search(r"(?ms)^      - name: Scan Docker image with Trivy\n.*?(?=^      - name:)", text).group()
+          script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+          open(f"{T}/scan-step.sh", "w").write(script)
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              for key in ("REGISTRY_IMAGE", "TRIVY_IMAGE"):
+                  env.write(f"{key}={re.search(rf'{key}: (\S+)', step).group(1)}\n")
+          print(script)
+          PY
+          # Same shape as prepare-trivy output, without a token: the test VEX repository is public.
+          cat > "$T/vex-config.json" <<'JSON'
+          {"repositories": [{"name": "internal", "url": "https://raw.githubusercontent.com/myTestOrg0/vex-scope-demo/image-scope-test", "enabled": true}]}
+          JSON
+          echo "VEX_CONFIG=$T/vex-config.json" >> "$GITHUB_ENV"
+
+      - name: Scan once per target and check the runner afterwards
+        run: |
+          set -uo pipefail
+          hosts_before="$(sha256sum /etc/hosts)"
+          certs_before="$(ls -A /etc/docker/certs.d 2>/dev/null || true)"
+          : > "$T/cases.tsv"
+          run_case() {  # <case> <remote name>
+            local name=$1 code=0 problems=""
+            export REMOTE_NAME=$2
+            echo "::group::$name  $REMOTE_NAME"
+            rm -rf "$RUNNER_TEMP/trivy/reports"
+            bash "$T/scan-step.sh" || code=$?
+            echo "::endgroup::"
+            cp "$RUNNER_TEMP/trivy/reports/trivy-report.json" "$T/r-$name.json" 2>/dev/null || true
+            [[ "$(sha256sum /etc/hosts)" == "$hosts_before" ]] || problems+="hosts-changed "
+            [[ "$(ls -A /etc/docker/certs.d 2>/dev/null || true)" == "$certs_before" ]] || problems+="certs.d-changed "
+            [[ -z "$(docker ps -aq --filter name=trivy-scan)" ]] || problems+="container-left "
+            [[ -z "$(docker network ls -q --filter name=trivy-scan)" ]] || problems+="network-left "
+            [[ ! -e "$RUNNER_TEMP/trivy/tls" ]] || problems+="tls-left "
+            if docker images --format '{{.Repository}}' | grep -q '^127\.0\.0\.1'; then problems+="tag-left "; fi
+            printf '%s\t%s\t%s\t%s\n' "$name" "$REMOTE_NAME" "$code" "${problems:-none}" >> "$T/cases.tsv"
+          }
+          run_case dev       "registry.dev.k8s-dev.org/team-si/$IMAGE_NAME"
+          run_case staging   "registry.staging.k8s-staging.org/team-si/$IMAGE_NAME"
+          run_case prod      "registry.prod.k8s-prod.org/team-si/$IMAGE_NAME"
+          run_case critical  "registry.critical.k8s-prod.org/team-si/$IMAGE_NAME"
+          run_case other     "registry.prod.k8s-prod.org/team-si/not-in-vex"
+          cat "$T/cases.tsv"
+
+      - name: Result
+        run: |
+          python3 - <<'PY'
+          import json, os
+          T, image = os.environ["T"], os.environ["IMAGE_NAME"]
+          G = ["GHSA-2xp9-vwfh-vxw4", "GHSA-2464-fhr4-w9xw"]
+          in_vex = image in ("staking-widget", "staking-vault-widget")
+          rows = [f"## VEX image scope test: `{os.environ['GITHUB_REPOSITORY']}`, image `{image}`", "",
+                  "| Case | Scanned as | Exit | Runner after scan | " + " | ".join(G) + " | Expected | |", "|---|---|---|---|---|---|---|---|"]
+          ok = True
+          for line in open(f"{T}/cases.tsv").read().splitlines():
+              name, remote, code, problems = line.split("\t")
+              expected = "hidden" if in_vex and name in ("dev", "staging", "prod") else "reported"
+              states, artifact = [], "no report"
+              try:
+                  r = json.load(open(f"{T}/r-{name}.json"))
+                  artifact = r.get("ArtifactName", "?")
+                  for g in G:
+                      state = "not in image"
+                      for res in r.get("Results") or []:
+                          if any(v["VulnerabilityID"] == g for v in res.get("Vulnerabilities") or []):
+                              state = "reported"
+                          for m in res.get("ExperimentalModifiedFindings") or []:
+                              if m["Finding"]["VulnerabilityID"] == g:
+                                  state = "hidden"
+                      states.append(state)
+              except OSError:
+                  states = ["no report"] * len(G)
+              good = code == "0" and problems == "none" and all(s == expected for s in states) and artifact == f"{remote}:scan"
+              ok &= good
+              rows.append(f"| {name} | `{artifact}` | {code} | {problems} | " + " | ".join(states) + f" | {expected} | {'✅' if good else '❌'} |")
+          rows += ["", f"**TEST: {'PASS' if ok else 'FAIL'}**"]
+          text = "\n".join(rows)
+          print(text)
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(text + "\n")
+          raise SystemExit(0 if ok else 1)
+          PY
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: vex-image-scope-${{ inputs.image_name }}
+          path: ${{ runner.temp }}/t/*.json
