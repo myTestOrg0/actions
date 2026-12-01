@@ -309,10 +309,8 @@ jobs:
           trivy_dir="$RUNNER_TEMP/trivy"
           mkdir -p "$trivy_dir/cache" "$trivy_dir/reports" "$trivy_dir/tls"
 
-          # Lido VEX statements are scoped to an image, and Trivy knows the image name
-          # only when it pulls the image from a registry. A temporary registry serves
-          # the image under its Harbor name inside a private Docker network; the runner
-          # itself keeps resolving that name to the real Harbor.
+          # Scan the image under its registry name: a temporary registry serves it
+          # inside a private Docker network, the runner's own name resolution is untouched.
           scan_id="trivy-scan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           scan_ref="$REMOTE_NAME:scan"
           registry="${REMOTE_NAME%%/*}"

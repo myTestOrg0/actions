@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$IMAGE_NAME" =~ ^[a-z0-9-]+$ ]] || { echo "bad image_name"; exit 1; }
-          T="$RUNNER_TEMP/t"; mkdir -p "$T"; echo "T=$T" >> "$GITHUB_ENV"
+          export T="$RUNNER_TEMP/t"; mkdir -p "$T"; echo "T=$T" >> "$GITHUB_ENV"
           docker build -q -t "$IMAGE_REF" app
           python3 - <<'PY'
           import os, re, textwrap
