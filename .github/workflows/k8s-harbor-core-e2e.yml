@@ -1,0 +1,131 @@
+# TEST: VEX statements keyed to harbor-core:80, scanned by the scan step of k8s-build-push-harbor.yml.
+#   pr41-before: lidofinance/actions#41 before the harbor-core change (branch test/vex-e2e)
+#   pr41-final:  lidofinance/actions#41 head, byte for byte (branch test/vex-harbor-core)
+# Scan and push steps are taken verbatim from the workflow file; ghcr.io stands in for Harbor.
+name: harbor-core VEX e2e
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  e2e:
+    name: ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {variant: pr41-before, ref: test/vex-e2e,         scanned_as: ghcr.io/mytestorg0/vex-e2e,        hidden: 0}
+          - {variant: pr41-final,  ref: test/vex-harbor-core, scanned_as: harbor-core:80/mytestorg0/vex-e2e, hidden: 2}
+    env:
+      IMAGE_REF: local-build:${{ github.run_id }}-${{ github.run_attempt }}
+      REMOTE_NAME: ghcr.io/mytestorg0/vex-e2e
+      IMAGE_TAG: e2e-${{ github.run_id }}-${{ matrix.variant }}
+      SCANNED_AS: ${{ matrix.scanned_as }}
+      HIDDEN: ${{ matrix.hidden }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: myTestOrg0/actions
+          ref: ${{ matrix.ref }}
+          path: wf
+          persist-credentials: false
+
+      - name: Build image, extract both steps
+        run: |
+          set -euo pipefail
+          export T="$RUNNER_TEMP/t"; mkdir -p "$T"; echo "T=$T" >> "$GITHUB_ENV"
+          docker build -q -t "$IMAGE_REF" app
+          python3 - <<'PY'
+          import os, re, textwrap
+          T = os.environ["T"]
+          text = open("wf/.github/workflows/k8s-build-push-harbor.yml").read()
+          def step(name):
+              block = re.search(rf"(?ms)^      - name: {re.escape(name)}\n.*?(?=^      - name:|\Z)", text).group()
+              return block, textwrap.dedent(block.split("        run: |\n", 1)[1])
+          scan, scan_script = step("Scan Docker image with Trivy")
+          _, push_script = step("Push Docker image")
+          open(f"{T}/scan.sh", "w").write(scan_script)
+          open(f"{T}/push.sh", "w").write(push_script)
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              for key in ("REGISTRY_IMAGE", "TRIVY_IMAGE"):
+                  env.write(f"{key}={re.search(rf'{key}: (\S+)', scan).group(1)}\n")
+          print("--- push step under test ---\n" + push_script)
+          PY
+          cat > "$T/vex-config.json" <<'JSON'
+          {"repositories": [{"name": "internal", "url": "https://raw.githubusercontent.com/myTestOrg0/vex-scope-demo/vex-harbor-core", "enabled": true}]}
+          JSON
+          echo "VEX_CONFIG=$T/vex-config.json" >> "$GITHUB_ENV"
+          sha256sum /etc/hosts | tee "$T/hosts.sha"
+          echo "ghcr.io before: $(getent hosts ghcr.io | awk '{print $1}' | head -1)"
+
+      - name: "1. Scan step (verbatim)"
+        run: bash "$T/scan.sh"
+
+      - name: "2. Check report and runner after the scan"
+        run: |
+          set -euo pipefail
+          r="$RUNNER_TEMP/trivy/reports/trivy-report.json"
+          echo "Scanned as: $(jq -r .ArtifactName "$r")"
+          jq -r '[.Results[]? | (.Vulnerabilities[]? | select(.VulnerabilityID|startswith("GHSA-2")) | "\(.VulnerabilityID) REPORTED"),
+                  (.ExperimentalModifiedFindings[]? | select(.Finding.VulnerabilityID|startswith("GHSA-2")) | "\(.Finding.VulnerabilityID) HIDDEN")] | .[]' "$r" | tee "$T/scan-verdict.txt"
+          [[ "$(jq -r .ArtifactName "$r")" == "$SCANNED_AS@sha256:"* ]]
+          echo "RepoDigests in the report: $(jq -c .Metadata.RepoDigests "$r")"
+          [[ "$(grep -c HIDDEN "$T/scan-verdict.txt" || true)" == "$HIDDEN" ]]
+          sha256sum -c "$T/hosts.sha"
+          ip="$(getent hosts ghcr.io | awk '{print $1}' | head -1)"; echo "ghcr.io after scan: $ip"
+          [[ "$ip" != 127.* ]]
+          [[ -z "$(docker ps -aq --filter name=trivy-scan)" && -z "$(docker network ls -q --filter name=trivy-scan)" ]]
+          echo "RepoDigests of the local image after the scan:"; docker image inspect "$IMAGE_REF" --format '{{json .RepoDigests}}'
+          echo "Tags of the local image after the scan:";        docker image inspect "$IMAGE_REF" --format '{{json .RepoTags}}'
+
+      - name: "3. Login to the real registry"
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: "4. Push step (verbatim)"
+        env:
+          LOCAL_IMAGE: ${{ env.IMAGE_REF }}
+        run: bash "$T/push.sh"
+
+      - name: "5. Check what landed in the real registry"
+        run: |
+          set -euo pipefail
+          ref="$REMOTE_NAME:$IMAGE_TAG"
+          remote_digest="$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)"
+          echo "Digest in ghcr.io:        $remote_digest"
+          echo "Local RepoDigests now:    $(docker image inspect "$IMAGE_REF" --format '{{json .RepoDigests}}')"
+          docker image inspect "$IMAGE_REF" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep -qx "$REMOTE_NAME@$remote_digest"
+          if docker buildx imagetools inspect "$REMOTE_NAME:scan" >/dev/null 2>&1; then echo "::error::scan tag reached ghcr.io"; exit 1; fi
+          echo "scan tag is not in ghcr.io: ok"
+          echo "REMOTE_DIGEST=$remote_digest" >> "$GITHUB_ENV"
+
+      - name: "6. Control: scan from ghcr.io (name ghcr.io/..., not harbor-core:80) with the same VEX, expect nothing hidden"
+        env:
+          GH_USER: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$T/c2" "$T/r2"
+          docker run --rm -v "$T/c2:/cache" -v "$T/r2:/reports" -v "$VEX_CONFIG:/root/.trivy/vex/repository.yaml:ro" \
+            -e TRIVY_CACHE_DIR=/cache -e TRIVY_USERNAME="$GH_USER" -e TRIVY_PASSWORD="$GH_TOKEN" \
+            "$TRIVY_IMAGE" image -q --image-src remote --vex repo --show-suppressed --scanners vuln \
+            --format json -o /reports/r.json "$REMOTE_NAME:$IMAGE_TAG"
+          echo "Scanned as: $(jq -r .ArtifactName "$T/r2/r.json")"
+          jq -r '[.Results[]? | (.Vulnerabilities[]? | select(.VulnerabilityID|startswith("GHSA-2")) | "\(.VulnerabilityID) REPORTED"),
+                  (.ExperimentalModifiedFindings[]? | select(.Finding.VulnerabilityID|startswith("GHSA-2")) | "\(.Finding.VulnerabilityID) HIDDEN")] | .[]' "$T/r2/r.json" | tee "$T/real-verdict.txt"
+          [[ "$(grep -c HIDDEN "$T/real-verdict.txt" || true)" == 0 ]]
+          echo "### ${{ matrix.variant }}: scanned as $SCANNED_AS, hidden $HIDDEN of 2: PASS" >> "$GITHUB_STEP_SUMMARY"
