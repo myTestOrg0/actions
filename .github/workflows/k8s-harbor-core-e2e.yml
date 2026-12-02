@@ -1,6 +1,6 @@
 # TEST: VEX statements keyed to harbor-core:80, scanned by the scan step of k8s-build-push-harbor.yml.
-#   pr41:        the workflow from lidofinance/actions#41 as is (branch test/vex-e2e)
-#   harbor-core: the same workflow, scanning the image as harbor-core:80/<project>/<image> (branch test/vex-harbor-core)
+#   pr41-before: lidofinance/actions#41 before the harbor-core change (branch test/vex-e2e)
+#   pr41-final:  lidofinance/actions#41 head, byte for byte (branch test/vex-harbor-core)
 # Scan and push steps are taken verbatim from the workflow file; ghcr.io stands in for Harbor.
 name: harbor-core VEX e2e
 
@@ -20,8 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {variant: pr41,        ref: test/vex-e2e,         scanned_as: ghcr.io/mytestorg0/vex-e2e,        hidden: 0}
-          - {variant: harbor-core, ref: test/vex-harbor-core, scanned_as: harbor-core:80/mytestorg0/vex-e2e, hidden: 2}
+          - {variant: pr41-before, ref: test/vex-e2e,         scanned_as: ghcr.io/mytestorg0/vex-e2e,        hidden: 0}
+          - {variant: pr41-final,  ref: test/vex-harbor-core, scanned_as: harbor-core:80/mytestorg0/vex-e2e, hidden: 2}
     env:
       IMAGE_REF: local-build:${{ github.run_id }}-${{ github.run_attempt }}
       REMOTE_NAME: ghcr.io/mytestorg0/vex-e2e

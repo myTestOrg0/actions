@@ -312,8 +312,7 @@ jobs:
           mkdir -p "$trivy_dir/cache" "$trivy_dir/reports" "$tls_dir"
 
           # Serve the image to the scanner from a temporary registry
-          # in an isolated network.
-          # Use the name Harbor's own scanner sees.
+          # in an isolated network, under the name Harbor's scanner uses.
           scan_host="harbor-core"
           repository="${REMOTE_NAME#*/}"
           scan_id="trivy-scan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
