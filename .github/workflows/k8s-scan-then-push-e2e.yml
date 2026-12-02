@@ -1,4 +1,4 @@
-# TEST: scan step, then the push step of k8s-build-push-harbor.yml, both verbatim,
+# TEST: scan step, then the push step of k8s-build-push-harbor.yml (PR lidofinance/actions#41), both verbatim,
 # with ghcr.io standing in for the target registry.
 name: Scan then push e2e
 
@@ -52,7 +52,7 @@ jobs:
           print("--- push step under test ---\n" + push_script)
           PY
           cat > "$T/vex-config.json" <<'JSON'
-          {"repositories": [{"name": "internal", "url": "https://raw.githubusercontent.com/myTestOrg0/vex-scope-demo/e2e-test", "enabled": true}]}
+          {"repositories": [{"name": "internal", "url": "https://raw.githubusercontent.com/myTestOrg0/vex-scope-demo/vex-e2e-data", "enabled": true}]}
           JSON
           echo "VEX_CONFIG=$T/vex-config.json" >> "$GITHUB_ENV"
           sha256sum /etc/hosts | tee "$T/hosts.sha"
@@ -68,7 +68,7 @@ jobs:
           echo "Scanned as: $(jq -r .ArtifactName "$r")"
           jq -r '[.Results[]? | (.Vulnerabilities[]? | select(.VulnerabilityID|startswith("GHSA-2")) | "\(.VulnerabilityID) REPORTED"),
                   (.ExperimentalModifiedFindings[]? | select(.Finding.VulnerabilityID|startswith("GHSA-2")) | "\(.Finding.VulnerabilityID) HIDDEN")] | .[]' "$r" | tee "$T/scan-verdict.txt"
-          [[ "$(jq -r .ArtifactName "$r")" == "$REMOTE_NAME:scan" ]]
+          [[ "$(jq -r .ArtifactName "$r")" == "$REMOTE_NAME@sha256:"* ]]
           [[ "$(grep -c HIDDEN "$T/scan-verdict.txt")" == 2 ]]
           sha256sum -c "$T/hosts.sha"
           ip="$(getent hosts ghcr.io | awk '{print $1}' | head -1)"; echo "ghcr.io after scan: $ip"
