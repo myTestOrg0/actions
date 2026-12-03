@@ -1,0 +1,99 @@
+# TEST: scan the same image with the scan step of lidofinance/actions main (docker save + --input)
+# and with the scan step of lidofinance/actions#41 (temporary registry), both taken verbatim
+# from the public repository, and compare the findings.
+name: scan parity main vs PR 41
+
+on:
+  workflow_call:
+    inputs:
+      pr_ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      IMAGE_REF: local-build:${{ github.run_id }}-${{ github.run_attempt }}
+      REMOTE_NAME: registry.example.org/team-example/app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: app, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: lidofinance/actions, ref: main, path: wf-main, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: lidofinance/actions, ref: "${{ inputs.pr_ref }}", path: wf-pr, persist-credentials: false}
+
+      - name: Build image, extract both scan steps
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP/t"; mkdir -p "$T"; echo "T=$T" >> "$GITHUB_ENV"
+          echo "main: $(git -C wf-main rev-parse --short HEAD)  pr: $(git -C wf-pr rev-parse --short HEAD)"
+          docker build -q -t "$IMAGE_REF" app
+          docker image inspect "$IMAGE_REF" --format 'image size: {{.Size}}'
+          export T
+          python3 - <<'PY'
+          import os, re, textwrap
+          T = os.environ["T"]
+          for name in ("main", "pr"):
+              text = open(f"wf-{name}/.github/workflows/k8s-build-push-harbor.yml").read()
+              block = re.search(r"(?ms)^      - name: Scan Docker image with Trivy\n.*?(?=^      - name:)", text).group()
+              open(f"{T}/scan-{name}.sh", "w").write(textwrap.dedent(block.split("        run: |\n", 1)[1]))
+              with open(f"{T}/env-{name}", "w") as env:
+                  for key in ("REGISTRY_IMAGE", "TRIVY_IMAGE"):
+                      m = re.search(rf"{key}: (\S+)", block)
+                      if m: env.write(f"export {key}={m.group(1)}\n")
+          PY
+          cat > "$T/vex-config.json" <<'JSON'
+          {"repositories": [
+            {"name": "dhi-vex", "url": "https://github.com/docker-hardened-images/advisories", "enabled": true},
+            {"name": "default", "url": "https://github.com/aquasecurity/vexhub", "enabled": true}]}
+          JSON
+
+      - name: Scan with the main step (docker save + --input)
+        run: |
+          set -euo pipefail
+          source "$T/env-main"; export VEX_CONFIG="$T/vex-config.json"
+          start=$(date +%s); bash "$T/scan-main.sh"; echo "main scan: $(( $(date +%s) - start ))s"
+          cp "$RUNNER_TEMP/trivy/reports/trivy-report.json" "$T/main.json"; rm -f "$RUNNER_TEMP/trivy/image.tar"
+
+      - name: Scan with the PR 41 step (temporary registry)
+        run: |
+          set -euo pipefail
+          source "$T/env-pr"; export VEX_CONFIG="$T/vex-config.json"
+          start=$(date +%s); bash "$T/scan-pr.sh"; echo "PR scan: $(( $(date +%s) - start ))s"
+          cp "$RUNNER_TEMP/trivy/reports/trivy-report.json" "$T/pr.json"
+
+      - name: Compare findings
+        run: |
+          set -euo pipefail
+          for n in main pr; do
+            jq -r '.Results[]? | .Target as $t | (.Vulnerabilities[]? | "reported\t\(.VulnerabilityID)\t\(.PkgName)\t\(.InstalledVersion)\t\(.Severity)"),
+                   (.ExperimentalModifiedFindings[]? | "hidden\t\(.Finding.VulnerabilityID)\t\(.Finding.PkgName)\t\(.Finding.InstalledVersion)\t\(.Finding.Severity)\t\(.Source)")' "$T/$n.json" | sort > "$T/$n.txt"
+            cut -f2- "$T/$n.txt" | sed 's/\t[^\t]*VEX.*$//' | sort -u > "$T/$n.all"
+            echo "$n: ArtifactName=$(jq -r .ArtifactName "$T/$n.json") reported=$(grep -c '^reported' "$T/$n.txt" || true) hidden=$(grep -c '^hidden' "$T/$n.txt" || true) CRITICAL reported=$(grep -P '^reported.*\tCRITICAL$' -c "$T/$n.txt" || true)"
+          done
+          jq -r '.Results[]? | "\(.Target | sub("@sha256:.*"; "")) \(.Class) packages=\(.Packages // [] | length)"' "$T/main.json" "$T/pr.json" || true
+          echo "--- detected findings (reported + hidden), main vs PR:"
+          if diff "$T/main.all" "$T/pr.all"; then echo "IDENTICAL: $(wc -l < "$T/main.all") findings"; else echo "::error::detected findings differ"; fail=1; fi
+          echo "--- reported/hidden split, main vs PR:"
+          if diff "$T/main.txt" "$T/pr.txt"; then echo "IDENTICAL split"; else echo "::warning::reported/hidden split differs (VEX scoped to image names)"; fi
+          {
+            echo "### Scan parity: main vs PR 41"
+            echo "detected findings identical: $([[ -z "${fail:-}" ]] && echo yes || echo NO)"
+            echo "main reported $(grep -c '^reported' "$T/main.txt" || true), PR reported $(grep -c '^reported' "$T/pr.txt" || true)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ -z "${fail:-}" ]]
+
+      - name: Runner is clean after the PR step
+        run: |
+          set -euo pipefail
+          [[ -z "$(docker ps -aq --filter name=trivy-scan-)" ]]
+          [[ -z "$(docker network ls -q --filter name=trivy-scan-)" ]]
+          [[ -z "$(sudo ls -A /etc/docker/certs.d 2>/dev/null || true)" ]]
+          ! docker images --format '{{.Repository}}' | grep -q '^127\.0\.0\.1'
+          docker image inspect "$IMAGE_REF" --format 'local image still present: {{json .RepoTags}}'
