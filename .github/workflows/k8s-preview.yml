@@ -20,11 +20,11 @@ on:
         required: true
         type: string
       registry:
-        description: Harbor hostname with optional port
+        description: Staging Harbor hostname with optional port
         required: true
         type: string
       registry_username:
-        description: Harbor robot account
+        description: Staging Harbor robot account
         required: true
         type: string
       harbor_project:
@@ -72,6 +72,10 @@ on:
 
 permissions: {}
 
+env:
+  DEV_HARBOR_REGISTRY: registry.iaac-ramiz.k8s-sandbox.org
+  DEV_HARBOR_USERNAME: 'robot$team-test-rw'
+
 defaults:
   run:
     shell: bash
@@ -101,8 +105,8 @@ jobs:
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           TARGET: ${{ inputs.target }}
           APP: ${{ inputs.app }}
-          REGISTRY: ${{ inputs.registry }}
-          REGISTRY_USERNAME: ${{ inputs.registry_username }}
+          REGISTRY: ${{ inputs.target == 'dev' && env.DEV_HARBOR_REGISTRY || inputs.registry }}
+          REGISTRY_USERNAME: ${{ inputs.target == 'dev' && env.DEV_HARBOR_USERNAME || inputs.registry_username }}
           HARBOR_PROJECT: ${{ inputs.harbor_project }}
           IMAGE: ${{ inputs.image }}
           CHARTS_REPOSITORY: ${{ inputs.charts_repository }}
@@ -231,9 +235,9 @@ jobs:
         if: inputs.target == 'dev'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
-          registry: ${{ inputs.registry }}
-          username: ${{ inputs.registry_username }}
-          password: ${{ secrets.HARBOR_DEV_TOKEN }}
+          registry: ${{ env.DEV_HARBOR_REGISTRY }}
+          username: ${{ env.DEV_HARBOR_USERNAME }}
+          password: ${{ secrets.HARBOR_IAAC_DEV_TOKEN }}
 
       - name: Log in to staging Harbor
         if: inputs.target == 'staging'
