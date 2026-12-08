@@ -11,8 +11,8 @@ on:
         description: Head branch of the pull request
         required: true
         type: string
-      preview_env:
-        description: Argo CD environment in the descriptor path and suffix of the GitHub environment
+      target:
+        description: Preview target (dev or staging)
         required: true
         type: string
       app:
@@ -99,7 +99,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PR_NUMBER: ${{ inputs.pr_number }}
           SOURCE_BRANCH: ${{ inputs.source_branch }}
-          PREVIEW_ENV: ${{ inputs.preview_env }}
+          TARGET: ${{ inputs.target }}
           APP: ${{ inputs.app }}
           REGISTRY: ${{ inputs.registry }}
           REGISTRY_USERNAME: ${{ inputs.registry_username }}
@@ -126,7 +126,7 @@ jobs:
           preview_name="$APP-preview-$PR_NUMBER"
 
           if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ &&
-                  "$PREVIEW_ENV" =~ $slug && "$APP" =~ $slug &&
+                  ( "$TARGET" == dev || "$TARGET" == staging ) && "$APP" =~ $slug &&
                   "${#preview_name}" -le 63 &&
                   "$REGISTRY" =~ ^[a-z0-9][a-z0-9.-]*(:[0-9]+)?$ &&
                   -n "$REGISTRY_USERNAME" &&
@@ -153,7 +153,7 @@ jobs:
           {
             echo "source_sha=$sha"
             echo "image_tag=$REGISTRY/$HARBOR_PROJECT/$IMAGE:pr-$PR_NUMBER"
-            echo "descriptor_path=previews/$PREVIEW_ENV/$APP-pr-$PR_NUMBER.yaml"
+            echo "descriptor_path=previews/$TARGET/$APP-pr-$PR_NUMBER.yaml"
             echo "charts_owner=${CHARTS_REPOSITORY%%/*}"
           } >> "$GITHUB_OUTPUT"
 
@@ -197,7 +197,7 @@ jobs:
   publish:
     needs: [validate, build]
     runs-on: ubuntu-24.04
-    environment: preview-${{ inputs.preview_env }}
+    environment: preview
     permissions:
       pull-requests: read
     outputs:
@@ -227,12 +227,21 @@ jobs:
             exit 1
           fi
 
-      - name: Log in to Harbor
+      - name: Log in to dev Harbor
+        if: inputs.target == 'dev'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ inputs.registry }}
           username: ${{ inputs.registry_username }}
-          password: ${{ secrets.REGISTRY_TOKEN }}
+          password: ${{ secrets.HARBOR_DEV_TOKEN }}
+
+      - name: Log in to staging Harbor
+        if: inputs.target == 'staging'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ inputs.registry }}
+          username: ${{ inputs.registry_username }}
+          password: ${{ secrets.HARBOR_STAGE_TOKEN }}
 
       - name: Push image and record registry digest
         id: push
@@ -247,7 +256,7 @@ jobs:
   deploy:
     needs: [validate, publish]
     runs-on: ubuntu-24.04
-    environment: preview-${{ inputs.preview_env }}
+    environment: preview
     permissions:
       pull-requests: read
     outputs:
@@ -299,8 +308,8 @@ jobs:
         id: charts-token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
-          client-id: ${{ vars.PREVIEW_CHARTS_APP_CLIENT_ID }}
-          private-key: ${{ secrets.PREVIEW_CHARTS_APP_PRIVATE_KEY }}
+          client-id: ${{ vars.K8S_HELM_UPDATER_DEVOPS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.K8S_HELM_UPDATER_DEVOPS_APP_PRIVATE_KEY }}
           owner: ${{ needs.validate.outputs.charts_owner }}
           repositories: ${{ inputs.charts_repository }}
           permission-contents: write
