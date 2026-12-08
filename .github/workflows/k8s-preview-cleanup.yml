@@ -14,47 +14,41 @@ jobs:
         with:
           ref: refs/heads/preview
 
-      - name: Install YAML parser
-        run: |
-          python3 -m venv "$RUNNER_TEMP/preview-cleanup"
-          "$RUNNER_TEMP/preview-cleanup/bin/python" -Im pip install PyYAML==6.0.3
-
       - name: Delete and push expired previews
+        shell: bash
         run: |
-          "$RUNNER_TEMP/preview-cleanup/bin/python" -I - <<'PY'
-          import os
-          import re
-          import subprocess
-          from datetime import UTC, datetime, timedelta
-          from pathlib import Path
+          yq --version
+          cutoff=$(date -u -d '72 hours ago' +%s)
 
-          import yaml
+          git ls-files -z -- ':(glob)previews/*/*.yaml' |
+            while IFS= read -r -d '' filename; do
+              [[ -f "$filename" && ! -L "$filename" ]] || continue
 
-          cutoff = datetime.now(UTC) - timedelta(hours=72)
-          paths = subprocess.check_output(
-              ["git", "ls-files", "-z", "--", ":(glob)previews/*/*.yaml"]
-          )
-          for raw_filename in paths.split(b"\0")[:-1]:
-              filename = os.fsdecode(raw_filename)
-              path = Path(filename)
-              if path.is_symlink() or not path.is_file():
-                  continue
+              if ! updated=$(yq eval-all --yaml-fix-merge-anchor-to-spec -r '
+                [.] | select(length == 1) | .[0] | select(tag == "!!map")
+                | .updated | explode(.) | select(tag == "!!str" or tag == "!!int")
+                | to_string | select(test("^[0-9]{8}([0-9]{4})?$"))
+              ' -- "$filename"); then
+                printf 'Skipping %q because YAML parsing failed\n' "$filename"
+                continue
+              fi
+              [[ -n "$updated" && "${updated:0:4}" != 0000 ]] || continue
 
-              try:
-                  preview = yaml.safe_load(path.read_text(encoding="utf-8"))
-                  updated = str(preview.get("updated")) if isinstance(preview, dict) else ""
-                  if not re.fullmatch(r"[0-9]{8}(?:[0-9]{4})?", updated):
-                      continue
-                  # Legacy records contain only a date and start at midnight UTC.
-                  date_format = "%Y%m%d" if len(updated) == 8 else "%Y%m%d%H%M"
-                  updated_at = datetime.strptime(updated, date_format).replace(tzinfo=UTC)
-              except (ValueError, yaml.YAMLError) as error:
-                  print(f"Skipping {filename!r}: {error}")
-                  continue
+              # Legacy date-only records start at midnight UTC.
+              if [[ ${#updated} -eq 8 ]]; then
+                updated=${updated}0000
+              fi
 
-              if updated_at < cutoff:
-                  subprocess.run(["git", "--literal-pathspecs", "rm", "--", filename], check=True)
-          PY
+              updated_iso="${updated:0:4}-${updated:4:2}-${updated:6:2} ${updated:8:2}:${updated:10:2}"
+              if ! updated_at=$(date -u -d "$updated_iso" +%s 2>/dev/null); then
+                printf 'Skipping %q because updated is invalid\n' "$filename"
+                continue
+              fi
+
+              if (( updated_at < cutoff )); then
+                git --literal-pathspecs rm -- "$filename"
+              fi
+            done
 
           deleted_files=$(git diff --cached --no-renames --diff-filter=D --name-only)
           if [ -z "$deleted_files" ]; then
