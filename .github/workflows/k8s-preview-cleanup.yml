@@ -1,0 +1,68 @@
+name: Reusable preview cleanup
+
+on:
+  workflow_call:
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/heads/preview
+
+      - name: Install YAML parser
+        run: |
+          python3 -m venv "$RUNNER_TEMP/preview-cleanup"
+          "$RUNNER_TEMP/preview-cleanup/bin/python" -Im pip install PyYAML==6.0.3
+
+      - name: Delete and push expired previews
+        run: |
+          "$RUNNER_TEMP/preview-cleanup/bin/python" -I - <<'PY'
+          import os
+          import re
+          import subprocess
+          from datetime import UTC, datetime, timedelta
+          from pathlib import Path
+
+          import yaml
+
+          cutoff = datetime.now(UTC) - timedelta(hours=72)
+          paths = subprocess.check_output(
+              ["git", "ls-files", "-z", "--", ":(glob)previews/*/*.yaml"]
+          )
+          for raw_filename in paths.split(b"\0")[:-1]:
+              filename = os.fsdecode(raw_filename)
+              path = Path(filename)
+              if path.is_symlink() or not path.is_file():
+                  continue
+
+              try:
+                  preview = yaml.safe_load(path.read_text(encoding="utf-8"))
+                  updated = str(preview.get("updated")) if isinstance(preview, dict) else ""
+                  if not re.fullmatch(r"[0-9]{8}(?:[0-9]{4})?", updated):
+                      continue
+                  # Legacy records contain only a date and start at midnight UTC.
+                  date_format = "%Y%m%d" if len(updated) == 8 else "%Y%m%d%H%M"
+                  updated_at = datetime.strptime(updated, date_format).replace(tzinfo=UTC)
+              except (ValueError, yaml.YAMLError) as error:
+                  print(f"Skipping {filename!r}: {error}")
+                  continue
+
+              if updated_at < cutoff:
+                  subprocess.run(["git", "--literal-pathspecs", "rm", "--", filename], check=True)
+          PY
+
+          deleted_files=$(git diff --cached --no-renames --diff-filter=D --name-only)
+          if [ -z "$deleted_files" ]; then
+            echo "No expired previews found."
+            exit 0
+          fi
+
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m 'Remove expired previews' -m "$deleted_files"
+          git push origin HEAD:refs/heads/preview
