@@ -291,7 +291,7 @@ jobs:
     runs-on: ubuntu-24.04
     environment: preview
     permissions:
-      pull-requests: read
+      pull-requests: write
     outputs:
       descriptor: ${{ steps.descriptor.outputs.descriptor }}
     steps:
@@ -432,3 +432,18 @@ jobs:
             fi
             sleep "$attempt"
           done
+
+      - name: Comment on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          APP: ${{ inputs.app }}
+          TARGET: ${{ inputs.target }}
+          PREVIEW_ACTION: ${{ inputs.action }}
+        run: |
+          if [[ "$PREVIEW_ACTION" == deploy ]]; then
+            body="Preview stand deployed - $APP-$PR_NUMBER.$TARGET.branch-preview.org"
+          else
+            body="Preview stand deleted"
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$body" --silent
