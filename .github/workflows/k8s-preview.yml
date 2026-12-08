@@ -36,8 +36,7 @@ on:
         required: true
         type: string
       image:
-        description: Image name within the Harbor project
-        required: true
+        description: Image name within the Harbor project (defaults to app)
         type: string
       dockerfile:
         description: Dockerfile path relative to the app repository root
@@ -56,8 +55,7 @@ on:
         default: main
         type: string
       chart_path:
-        description: Helm chart path relative to the charts repository root
-        required: true
+        description: Helm chart path relative to the charts repository root (defaults to app)
         type: string
       name_parameter:
         description: Helm parameter used to give preview resources unique names
@@ -123,11 +121,10 @@ jobs:
           REGISTRY: ${{ inputs.target == 'dev' && env.DEV_HARBOR_REGISTRY || inputs.registry }}
           REGISTRY_USERNAME: ${{ inputs.target == 'dev' && env.DEV_HARBOR_USERNAME || inputs.registry_username }}
           HARBOR_PROJECT: ${{ inputs.harbor_project }}
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ inputs.image || inputs.app }}
           CHARTS_REPOSITORY: ${{ inputs.charts_repository }}
           CHARTS_BRANCH: ${{ inputs.charts_branch }}
           CHART_REVISION: ${{ inputs.chart_revision }}
-          CHART_PATH: ${{ inputs.chart_path }}
           NAME_PARAMETER: ${{ inputs.name_parameter }}
           INGRESS_COMPONENT: ${{ inputs.ingress_component }}
         run: |
@@ -159,7 +156,7 @@ jobs:
              ! [[ "$REGISTRY" =~ ^[a-z0-9][a-z0-9.-]*(:[0-9]+)?$ &&
                   -n "$REGISTRY_USERNAME" &&
                   "$HARBOR_PROJECT" =~ $image_segment && "$IMAGE" =~ $image_segment &&
-                  -n "$CHART_REVISION" && -n "$CHART_PATH" &&
+                  -n "$CHART_REVISION" &&
                   "$NAME_PARAMETER" =~ $helm_path && ! "$NAME_PARAMETER" =~ $global_path &&
                   ( -z "$INGRESS_COMPONENT" || "$INGRESS_COMPONENT" =~ ^[A-Za-z0-9_-]+$ ) ]]; then
             echo "::error::Invalid Harbor or Helm configuration for preview deployment."
@@ -303,7 +300,7 @@ jobs:
           APP: ${{ inputs.app }}
           CHARTS_REPOSITORY: ${{ inputs.charts_repository }}
           CHART_REVISION: ${{ inputs.chart_revision }}
-          CHART_PATH: ${{ inputs.chart_path }}
+          CHART_PATH: ${{ inputs.chart_path || inputs.app }}
           NAME_PARAMETER: ${{ inputs.name_parameter }}
           INGRESS_COMPONENT: ${{ inputs.ingress_component }}
           SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
