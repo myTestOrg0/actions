@@ -62,6 +62,16 @@ on:
       ingress_component:
         description: Helm dependency alias to expose when multiple components define ingress
         type: string
+    secrets:
+      HARBOR_IAAC_DEV_TOKEN:
+        description: IaaC Harbor robot token from the caller's preview environment
+        required: false
+      HARBOR_STAGE_TOKEN:
+        description: Staging Harbor robot token from the caller's preview environment
+        required: false
+      K8S_HELM_UPDATER_DEVOPS_APP_PRIVATE_KEY:
+        description: Charts GitHub App private key from the caller's preview environment
+        required: false
     outputs:
       image_ref:
         description: Published image pinned to the registry digest
