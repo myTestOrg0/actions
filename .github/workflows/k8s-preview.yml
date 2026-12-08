@@ -442,7 +442,7 @@ jobs:
           PREVIEW_ACTION: ${{ inputs.action }}
         run: |
           if [[ "$PREVIEW_ACTION" == deploy ]]; then
-            body="Preview stand deployed - $APP-$PR_NUMBER.$TARGET.branch-preview.org"
+            body="Preview stand deployed - https://$APP-$PR_NUMBER.$TARGET.branch-preview.org/"
           else
             body="Preview stand deleted"
           fi
