@@ -61,6 +61,10 @@ on:
         description: Helm parameter used to give preview resources unique names
         default: overrides.name
         type: string
+      additional_name_aliases:
+        description: JSON list of additional Helm aliases that need PR-specific resource names
+        default: "[]"
+        type: string
       ingress_component:
         description: Helm dependency alias to expose when multiple components define ingress
         type: string
@@ -126,6 +130,7 @@ jobs:
           CHARTS_BRANCH: ${{ inputs.charts_branch }}
           CHART_REVISION: ${{ inputs.chart_revision }}
           NAME_PARAMETER: ${{ inputs.name_parameter }}
+          ADDITIONAL_NAME_ALIASES: ${{ inputs.additional_name_aliases }}
           INGRESS_COMPONENT: ${{ inputs.ingress_component }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ||
@@ -160,6 +165,19 @@ jobs:
                   "$NAME_PARAMETER" =~ $helm_path && ! "$NAME_PARAMETER" =~ $global_path &&
                   ( -z "$INGRESS_COMPONENT" || "$INGRESS_COMPONENT" =~ ^[A-Za-z0-9_-]+$ ) ]]; then
             echo "::error::Invalid Harbor or Helm configuration for preview deployment."
+            exit 1
+          fi
+
+          if [[ "$PREVIEW_ACTION" == deploy ]] &&
+             ! jq -es --arg primary "$NAME_PARAMETER" --arg name "$preview_name" --arg slug "$slug" '
+               length == 1 and (.[0] |
+                 type == "array" and (unique | length) == length and all(.[];
+                   type == "string" and test($slug) and . != "global" and
+                   (. + ".name") != $primary and ($name + "-" + . | length) <= 63
+                 )
+               )
+             ' <<< "$ADDITIONAL_NAME_ALIASES" >/dev/null; then
+            echo "::error::additional_name_aliases must be a JSON list of distinct DNS-label aliases with unique preview resource names."
             exit 1
           fi
 
@@ -302,6 +320,7 @@ jobs:
           CHART_REVISION: ${{ inputs.chart_revision }}
           CHART_PATH: ${{ inputs.chart_path || inputs.app }}
           NAME_PARAMETER: ${{ inputs.name_parameter }}
+          ADDITIONAL_NAME_ALIASES: ${{ inputs.additional_name_aliases }}
           INGRESS_COMPONENT: ${{ inputs.ingress_component }}
           SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
           IMAGE_REF: ${{ needs.publish.outputs.image_ref }}
@@ -326,6 +345,9 @@ jobs:
               "image": env["IMAGE_REF"],
               "updated": datetime.now(timezone.utc).strftime("%Y%m%d%H%M"),
           }
+          additional_aliases = json.loads(env["ADDITIONAL_NAME_ALIASES"])
+          if additional_aliases:
+              fields["additionalNameAliases"] = additional_aliases
           if env["INGRESS_COMPONENT"]:
               fields["ingressComponent"] = env["INGRESS_COMPONENT"]
 
