@@ -169,12 +169,15 @@ jobs:
           fi
 
           if [[ "$PREVIEW_ACTION" == deploy ]] &&
-             ! jq -es --arg primary "$NAME_PARAMETER" --arg name "$preview_name" --arg slug "$slug" '
+             ! jq -es --arg primary "$NAME_PARAMETER" --arg app "$APP" --arg pr "$PR_NUMBER" --arg slug "$slug" '
                length == 1 and (.[0] |
-                 type == "array" and (unique | length) == length and all(.[];
-                   type == "string" and test($slug) and . != "global" and
-                   (. + ".name") != $primary and ($name + "-" + . | length) <= 63
-                 )
+                 type == "array" and all(.[];
+                   type == "string" and test($slug) and . != "global" and . != $app and
+                   (. + ".name") != $primary
+                 ) and
+                 (map((if startswith($app + "-") then . else $app + "-" + . end)
+                      + "-preview-" + $pr) |
+                   (unique | length) == length and all(.[]; length <= 63))
                )
              ' <<< "$ADDITIONAL_NAME_ALIASES" >/dev/null; then
             echo "::error::additional_name_aliases must be a JSON list of distinct DNS-label aliases with unique preview resource names."
