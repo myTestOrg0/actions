@@ -12,8 +12,8 @@ on:
         required: true
         type: string
       source_branch:
-        description: Head branch of the pull request
-        required: true
+        description: Optional expected PR head branch for existing callers
+        required: false
         type: string
       target:
         description: Preview target (dev or staging, or all for PR-close cleanup)
@@ -98,7 +98,6 @@ defaults:
 
 concurrency:
   group: preview-pr-${{ inputs.pr_number }}
-  cancel-in-progress: false
   queue: max
 
 jobs:
@@ -124,88 +123,77 @@ jobs:
           PREVIEW_ACTION: ${{ inputs.action }}
           APP: ${{ inputs.app }}
           REGISTRY: ${{ inputs.target == 'dev' && env.DEV_HARBOR_REGISTRY || inputs.registry }}
-          REGISTRY_USERNAME: ${{ inputs.target == 'dev' && env.DEV_HARBOR_USERNAME || inputs.registry_username }}
           HARBOR_PROJECT: ${{ inputs.harbor_project }}
           IMAGE: ${{ inputs.image || inputs.app }}
           CHARTS_REPOSITORY: ${{ inputs.charts_repository }}
           CHARTS_BRANCH: ${{ inputs.charts_branch }}
-          CHART_REVISION: ${{ inputs.chart_revision }}
           NAME_PARAMETER: ${{ inputs.name_parameter }}
           ADDITIONAL_NAME_ALIASES: ${{ inputs.additional_name_aliases }}
           INGRESS_COMPONENT: ${{ inputs.ingress_component }}
         run: |
-          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" || "$GITHUB_REF_PROTECTED" != true ]]; then
-            echo "::error::Preview management requires the protected default branch."
+          fail() {
+            echo "::error::$1"
             exit 1
-          fi
+          }
 
-          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$TARGET" == all ]] &&
-             ! [[ "$GITHUB_EVENT_NAME" == pull_request_target && "$PREVIEW_ACTION" == delete &&
-                  "$TARGET" == all && "$PR_NUMBER" == "$CLOSED_PR_NUMBER" ]]; then
-            echo "::error::Use a manual dispatch for one target or the PR closed event to delete both targets."
-            exit 1
-          fi
+          [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" && "$GITHUB_REF_PROTECTED" == true ]] ||
+            fail "Preview management requires the protected default branch."
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]] || fail "Enter a valid PR number."
+
+          case "$GITHUB_EVENT_NAME:$PREVIEW_ACTION:$TARGET" in
+            workflow_dispatch:deploy:dev|workflow_dispatch:deploy:staging|workflow_dispatch:delete:dev|workflow_dispatch:delete:staging) ;;
+            pull_request_target:delete:all)
+              [[ "$PR_NUMBER" == "$CLOSED_PR_NUMBER" ]] || fail "Cleanup requires the closed PR number."
+              ;;
+            *) fail "Run deploy or delete for dev or staging. Only PR-close cleanup can delete both targets." ;;
+          esac
 
           slug='^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'
-          image_segment='^[a-z0-9]+([._-][a-z0-9]+)*$'
-          helm_path='^[A-Za-z0-9_-]+(\[[0-9]+\]|\.[A-Za-z0-9_-]+)*$'
-          global_path='^global($|\.|\[)'
           preview_name="$APP-preview-$PR_NUMBER"
+          [[ "$APP" =~ $slug && "${#preview_name}" -le 63 ]] || fail "Invalid preview app name."
 
-          if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ &&
-                  ( "$PREVIEW_ACTION" == deploy || "$PREVIEW_ACTION" == delete ) &&
-                  ( "$TARGET" == dev || "$TARGET" == staging || "$TARGET" == all ) && "$APP" =~ $slug &&
-                  "${#preview_name}" -le 63 &&
-                  "$CHARTS_REPOSITORY" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ &&
-                  "$CHARTS_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] ||
-             ! git check-ref-format "refs/heads/$CHARTS_BRANCH"; then
-            echo "::error::Invalid preview request or charts destination."
-            exit 1
-          fi
+          [[ "$CHARTS_REPOSITORY" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ &&
+             "$CHARTS_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] &&
+            git check-ref-format "refs/heads/$CHARTS_BRANCH" || fail "Invalid charts destination."
 
-          if [[ "$PREVIEW_ACTION" == deploy ]] &&
-             ! [[ "$REGISTRY" =~ ^[a-z0-9][a-z0-9.-]*(:[0-9]+)?$ &&
-                  -n "$REGISTRY_USERNAME" &&
-                  "$HARBOR_PROJECT" =~ $image_segment && "$IMAGE" =~ $image_segment &&
-                  -n "$CHART_REVISION" &&
-                  "$NAME_PARAMETER" =~ $helm_path && ! "$NAME_PARAMETER" =~ $global_path &&
-                  ( -z "$INGRESS_COMPONENT" || "$INGRESS_COMPONENT" =~ ^[A-Za-z0-9_-]+$ ) ]]; then
-            echo "::error::Invalid Harbor or Helm configuration for preview deployment."
-            exit 1
-          fi
+          if [[ "$PREVIEW_ACTION" == deploy ]]; then
+            image_repository="$REGISTRY/$HARBOR_PROJECT/$IMAGE"
+            registry='[a-z0-9][a-z0-9.-]*(:[0-9]+)?'
+            image_segment='[a-z0-9]+([._-][a-z0-9]+)*'
+            [[ "$image_repository" =~ ^$registry/$image_segment/$image_segment$ ]] ||
+              fail "Invalid Harbor image repository."
 
-          if [[ "$PREVIEW_ACTION" == deploy ]] &&
-             ! jq -es --arg primary "$NAME_PARAMETER" --arg app "$APP" --arg pr "$PR_NUMBER" --arg slug "$slug" '
-               length == 1 and (.[0] |
-                 type == "array" and all(.[];
-                   type == "string" and test($slug) and . != "global" and . != $app and
-                   (. + ".name") != $primary
-                 ) and
-                 (map((if startswith($app + "-") then . else $app + "-" + . end)
-                      + "-preview-" + $pr) |
-                   (unique | length) == length and all(.[]; length <= 63))
-               )
-             ' <<< "$ADDITIONAL_NAME_ALIASES" >/dev/null; then
-            echo "::error::additional_name_aliases must be a JSON list of distinct DNS-label aliases with unique preview resource names."
-            exit 1
+            helm_path='^[A-Za-z0-9_-]+(\[[0-9]+\]|\.[A-Za-z0-9_-]+)*$'
+            global_path='^global($|\.|\[)'
+            [[ "$NAME_PARAMETER" =~ $helm_path && ! "$NAME_PARAMETER" =~ $global_path &&
+               "$INGRESS_COMPONENT" =~ ^[A-Za-z0-9_-]*$ ]] || fail "Invalid preview Helm override."
+
+            jq -es --arg primary "$NAME_PARAMETER" --arg app "$APP" --arg pr "$PR_NUMBER" --arg slug "$slug" '
+              length == 1 and (.[0] |
+                type == "array" and all(.[];
+                  type == "string" and test($slug) and . != "global" and . != $app and
+                  (. + ".name") != $primary
+                ) and
+                (map((if startswith($app + "-") then . else $app + "-" + . end)
+                     + "-preview-" + $pr) |
+                  (unique | length) == length and all(.[]; length <= 63))
+              )
+            ' <<< "$ADDITIONAL_NAME_ALIASES" >/dev/null ||
+              fail "Additional Helm aliases must produce distinct, valid preview resource names."
+            echo "image_tag=$image_repository:pr-$PR_NUMBER" >> "$GITHUB_OUTPUT"
           fi
 
           pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
           sha=$(jq -r --arg repository "$GITHUB_REPOSITORY" --arg branch "$SOURCE_BRANCH" '
-            select(.head.repo.full_name == $repository and .head.ref == $branch)
+            select(.head.repo.full_name == $repository and ($branch == "" or .head.ref == $branch))
             | .head.sha' <<< "$pr")
-          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Use a PR whose head is the selected branch in this repository."
-            exit 1
-          fi
-          if [[ "$PREVIEW_ACTION" == deploy && "$(jq -r '.state' <<< "$pr")" != open ]]; then
-            echo "::error::Only an open PR can be deployed."
-            exit 1
-          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] ||
+            fail "Use a PR from this repository. If source_branch is supplied, it must match the PR head."
+          [[ "$PREVIEW_ACTION" != deploy || "$(jq -r '.state' <<< "$pr")" == open ]] ||
+            fail "Only an open PR can be deployed."
 
           {
             echo "source_sha=$sha"
-            echo "image_tag=$REGISTRY/$HARBOR_PROJECT/$IMAGE:pr-$PR_NUMBER"
             echo "descriptor_file=$APP-pr-$PR_NUMBER.yaml"
             echo "charts_owner=${CHARTS_REPOSITORY%%/*}"
           } >> "$GITHUB_OUTPUT"
@@ -250,7 +238,6 @@ jobs:
 
   publish:
     needs: [validate, build]
-    if: inputs.action == 'deploy'
     runs-on: ubuntu-24.04
     environment: preview
     permissions:
