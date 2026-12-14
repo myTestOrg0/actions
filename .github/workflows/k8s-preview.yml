@@ -16,7 +16,7 @@ on:
         required: false
         type: string
       target:
-        description: Preview target (dev or staging, or all for PR-close cleanup)
+        description: Preview target (dev or staging)
         required: true
         type: string
       app:
@@ -115,8 +115,6 @@ jobs:
         id: request
         env:
           GH_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          CLOSED_PR_NUMBER: ${{ github.event_name == 'pull_request_target' && github.event.action == 'closed' && format('{0}', github.event.pull_request.number) || '' }}
           PR_NUMBER: ${{ inputs.pr_number }}
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           TARGET: ${{ inputs.target }}
@@ -136,17 +134,12 @@ jobs:
             exit 1
           }
 
-          [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" && "$GITHUB_REF_PROTECTED" == true ]] ||
-            fail "Preview management requires the protected default branch."
           [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]] || fail "Enter a valid PR number."
 
-          case "$GITHUB_EVENT_NAME:$PREVIEW_ACTION:$TARGET" in
-            workflow_dispatch:deploy:dev|workflow_dispatch:deploy:staging|workflow_dispatch:delete:dev|workflow_dispatch:delete:staging) ;;
-            pull_request_target:delete:all)
-              [[ "$PR_NUMBER" == "$CLOSED_PR_NUMBER" ]] || fail "Cleanup requires the closed PR number."
-              ;;
-            *) fail "Run deploy or delete for dev or staging. Only PR-close cleanup can delete both targets." ;;
-          esac
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch &&
+             ( "$PREVIEW_ACTION" == deploy || "$PREVIEW_ACTION" == delete ) &&
+             ( "$TARGET" == dev || "$TARGET" == staging ) ]] ||
+            fail "Manually run deploy or delete for dev or staging."
 
           slug='^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'
           preview_name="$APP-preview-$PR_NUMBER"
@@ -364,7 +357,6 @@ jobs:
           permission-contents: write
 
       - name: Commit preview change to the team charts branch
-        id: charts-change
         env:
           GH_TOKEN: ${{ steps.charts-token.outputs.token }}
           PR_TOKEN: ${{ github.token }}
@@ -379,17 +371,13 @@ jobs:
         run: |
           ref_api="repos/$CHARTS_REPOSITORY/git/ref/heads/$CHARTS_BRANCH"
           descriptor_path="previews/$TARGET/$DESCRIPTOR_FILE"
-          targets=("$TARGET")
-          if [[ "$TARGET" == all ]]; then
-            targets=(dev staging)
-          fi
           if [[ "$PREVIEW_ACTION" == deploy ]]; then
             contents=$(base64 -w0 "$RUNNER_TEMP/descriptor.yaml")
             changes=$(jq -cn --arg path "$descriptor_path" --arg contents "$contents" \
               '{additions: [{path: $path, contents: $contents}]}')
             message="Update $APP preview for PR #$PR_NUMBER"
           else
-            message="Delete $APP preview descriptors for PR #$PR_NUMBER"
+            message="Delete $APP preview descriptor for PR #$PR_NUMBER"
           fi
 
           query='mutation($repo: String!, $branch: String!, $base: GitObjectID!,
@@ -413,37 +401,27 @@ jobs:
                 exit 1
               fi
             else
-              deleted_paths=()
-              for target in "${targets[@]}"; do
-                path="previews/$target/$DESCRIPTOR_FILE"
-                object_type=$(gh api graphql -f query='
-                  query($owner: String!, $repo: String!, $expression: String!) {
-                    repository(owner: $owner, name: $repo) {
-                      object(expression: $expression) { __typename }
-                    }
-                  }' -f owner="${CHARTS_REPOSITORY%%/*}" -f repo="${CHARTS_REPOSITORY#*/}" \
-                  -f expression="$base:$path" \
-                  --jq '.data.repository | if . == null then error("Charts repository unavailable") else .object.__typename // "missing" end')
-                case "$object_type" in
-                  missing) continue ;;
-                  Blob) deleted_paths+=("$path") ;;
-                  *) echo "::error::Preview descriptor $path does not point to a file."; exit 1 ;;
-                esac
-              done
-
-              if (( ${#deleted_paths[@]} == 0 )); then
-                echo "No preview descriptors found for the requested targets." >> "$GITHUB_STEP_SUMMARY"
-                exit 0
-              fi
-
-              changes=$(printf '%s\n' "${deleted_paths[@]}" | jq -Rn '{deletions: [inputs | {path: .}]}')
-              if [[ "$TARGET" == all ]]; then
-                state=$(GH_TOKEN="$PR_TOKEN" gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.state')
-                if [[ "$state" != closed ]]; then
-                  echo "The PR is open again. Skipping automatic preview deletion." >> "$GITHUB_STEP_SUMMARY"
+              object_type=$(gh api graphql -f query='
+                query($owner: String!, $repo: String!, $expression: String!) {
+                  repository(owner: $owner, name: $repo) {
+                    object(expression: $expression) { __typename }
+                  }
+                }' -f owner="${CHARTS_REPOSITORY%%/*}" -f repo="${CHARTS_REPOSITORY#*/}" \
+                -f expression="$base:$descriptor_path" \
+                --jq '.data.repository | if . == null then error("Charts repository unavailable") else .object.__typename // "missing" end')
+              case "$object_type" in
+                missing)
+                  echo "No preview descriptor found for $TARGET." >> "$GITHUB_STEP_SUMMARY"
                   exit 0
-                fi
-              fi
+                  ;;
+                Blob)
+                  changes=$(jq -cn --arg path "$descriptor_path" '{deletions: [{path: $path}]}')
+                  ;;
+                *)
+                  echo "::error::Preview descriptor $descriptor_path does not point to a file."
+                  exit 1
+                  ;;
+              esac
             fi
 
             if commit=$(jq -cn --arg query "$query" --arg repo "$CHARTS_REPOSITORY" \
@@ -458,11 +436,7 @@ jobs:
                   printf '```\n'
                 } >> "$GITHUB_STEP_SUMMARY"
               else
-                {
-                  printf 'Deleted preview descriptors in [the charts commit](%s).\n\n' "$commit"
-                  printf -- '- `%s`\n' "${deleted_paths[@]}"
-                } >> "$GITHUB_STEP_SUMMARY"
-                echo "deleted=true" >> "$GITHUB_OUTPUT"
+                printf 'Deleted %s in [the charts commit](%s).\n' "$descriptor_path" "$commit" >> "$GITHUB_STEP_SUMMARY"
               fi
               exit 0
             fi
@@ -474,7 +448,6 @@ jobs:
           done
 
       - name: Comment on the pull request
-        if: inputs.target != 'all' || steps.charts-change.outputs.deleted == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr_number }}
