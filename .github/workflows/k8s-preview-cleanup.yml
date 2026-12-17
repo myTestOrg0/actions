@@ -2,61 +2,119 @@ name: Reusable preview cleanup
 
 on:
   workflow_call:
+    secrets:
+      K8S_HELM_UPDATER_DEVOPS_APP_PRIVATE_KEY:
+        description: Charts GitHub App private key from the caller's preview environment
+        required: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   cleanup:
     runs-on: ubuntu-24.04
+    environment: preview
+    permissions:
+      contents: read
     steps:
+      # Without owner and repositories, the token is scoped to the calling charts repository only.
+      - name: Create charts repository installation token
+        id: charts-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.K8S_HELM_UPDATER_DEVOPS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.K8S_HELM_UPDATER_DEVOPS_APP_PRIVATE_KEY }}
+          permission-contents: write
+
       - uses: actions/checkout@v7
         with:
           ref: refs/heads/preview
 
-      - name: Delete and push expired previews
+      - name: Delete expired previews
         shell: bash
+        env:
+          GH_TOKEN: ${{ steps.charts-token.outputs.token }}
         run: |
           yq --version
           cutoff=$(date -u -d '72 hours ago' +%s)
+          ref_api="repos/$GITHUB_REPOSITORY/git/ref/heads/preview"
 
-          git ls-files -z -- ':(glob)previews/*/*.yaml' |
-            while IFS= read -r -d '' filename; do
-              [[ -f "$filename" && ! -L "$filename" ]] || continue
+          # Prints the expired descriptor paths of the checked-out commit, NUL-separated.
+          find_expired() {
+            git ls-files -z -- ':(glob)previews/*/*.yaml' |
+              while IFS= read -r -d '' filename; do
+                [[ -f "$filename" && ! -L "$filename" ]] || continue
 
-              if ! updated=$(yq eval-all --yaml-fix-merge-anchor-to-spec -r '
-                [.] | select(length == 1) | .[0] | select(tag == "!!map")
-                | .updated | explode(.) | select(tag == "!!str" or tag == "!!int")
-                | to_string | select(test("^[0-9]{8}([0-9]{4})?$"))
-              ' -- "$filename"); then
-                printf 'Skipping %q because YAML parsing failed\n' "$filename"
-                continue
-              fi
-              [[ -n "$updated" && "${updated:0:4}" != 0000 ]] || continue
+                if ! updated=$(yq eval-all --yaml-fix-merge-anchor-to-spec -r '
+                  [.] | select(length == 1) | .[0] | select(tag == "!!map")
+                  | .updated | explode(.) | select(tag == "!!str" or tag == "!!int")
+                  | to_string | select(test("^[0-9]{8}([0-9]{4})?$"))
+                ' -- "$filename"); then
+                  printf 'Skipping %q because YAML parsing failed\n' "$filename" >&2
+                  continue
+                fi
+                [[ -n "$updated" && "${updated:0:4}" != 0000 ]] || continue
 
-              # Legacy date-only records start at midnight UTC.
-              if [[ ${#updated} -eq 8 ]]; then
-                updated=${updated}0000
-              fi
+                # Legacy date-only records start at midnight UTC.
+                if [[ ${#updated} -eq 8 ]]; then
+                  updated=${updated}0000
+                fi
 
-              updated_iso="${updated:0:4}-${updated:4:2}-${updated:6:2} ${updated:8:2}:${updated:10:2}"
-              if ! updated_at=$(date -u -d "$updated_iso" +%s 2>/dev/null); then
-                printf 'Skipping %q because updated is invalid\n' "$filename"
-                continue
-              fi
+                updated_iso="${updated:0:4}-${updated:4:2}-${updated:6:2} ${updated:8:2}:${updated:10:2}"
+                if ! updated_at=$(date -u -d "$updated_iso" +%s 2>/dev/null); then
+                  printf 'Skipping %q because updated is invalid\n' "$filename" >&2
+                  continue
+                fi
 
-              if (( updated_at < cutoff )); then
-                git --literal-pathspecs rm -- "$filename"
-              fi
-            done
+                if (( updated_at < cutoff )); then
+                  printf '%s\0' "$filename"
+                fi
+              done
+          }
 
-          deleted_files=$(git diff --cached --no-renames --diff-filter=D --name-only)
-          if [ -z "$deleted_files" ]; then
-            echo "No expired previews found."
-            exit 0
-          fi
+          query='mutation($repo: String!, $branch: String!, $base: GitObjectID!,
+                          $changes: FileChanges!, $message: String!, $body: String!) {
+            createCommitOnBranch(input: {
+              branch: { repositoryNameWithOwner: $repo, branchName: $branch }
+              expectedHeadOid: $base
+              message: { headline: $message, body: $body }
+              fileChanges: $changes
+            }) { commit { url } }
+          }'
 
-          git -c user.name='github-actions[bot]' \
-            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m 'Remove expired previews' -m "$deleted_files"
-          git push origin HEAD:refs/heads/preview
+          # The commit only lands if preview is still at the scanned commit,
+          # so a concurrent preview update makes us rescan instead of losing it.
+          for attempt in 1 2 3 4; do
+            if (( attempt > 1 )); then
+              git fetch --no-tags --depth=1 origin refs/heads/preview
+              git checkout --quiet --detach FETCH_HEAD
+            fi
+            base=$(git rev-parse HEAD)
+
+            expired=$(find_expired | jq -Rsc 'split("\u0000") | map(select(length > 0))')
+            if [[ "$expired" == '[]' ]]; then
+              echo "No expired previews found."
+              exit 0
+            fi
+
+            changes=$(jq -c '{deletions: map({path: .})}' <<< "$expired")
+            body=$(jq -r 'join("\n")' <<< "$expired")
+
+            if commit=$(jq -cn --arg query "$query" --arg repo "$GITHUB_REPOSITORY" \
+              --arg branch preview --arg base "$base" --arg message 'Remove expired previews' \
+              --arg body "$body" --argjson changes "$changes" \
+              '{query: $query, variables: {$repo, $branch, $base, $changes, $message, $body}}' |
+              gh api graphql --method POST --input - --jq '.data.createCommitOnBranch.commit.url') &&
+              [[ -n "$commit" ]]; then
+              printf 'Removed expired previews in [the charts commit](%s):\n\n' "$commit" >> "$GITHUB_STEP_SUMMARY"
+              jq -r '.[] | "- `\(.)`"' <<< "$expired" >> "$GITHUB_STEP_SUMMARY"
+              echo "$body"
+              exit 0
+            fi
+
+            # Retry only when preview moved; any other failure is final.
+            if [[ "$attempt" == 4 || "$(gh api "$ref_api" --jq '.object.sha')" == "$base" ]]; then
+              exit 1
+            fi
+            echo "preview moved during cleanup, rescanning (attempt $attempt)."
+          done
