@@ -63,13 +63,6 @@ on:
           K8S_HELM_UPDATER_<TEAM>_APP_PRIVATE_KEY secret are read from the preview environment.
         required: true
         type: string
-    secrets:
-      HARBOR_IAAC_DEV_TOKEN:
-        description: IaaC Harbor robot token from the caller's preview environment
-        required: false
-      HARBOR_STAGE_TOKEN:
-        description: Staging Harbor robot token from the caller's preview environment
-        required: false
     outputs:
       image_ref:
         description: Published image pinned to the registry digest
